@@ -643,7 +643,6 @@ def snapshot(issues):
             # the verdict costs nothing and closes that hole.
             # An owner describing their own issue is not claiming it, however the text reads.
             "body_claim": is_claim(i.get("body"))
-            and not is_release(_unquoted(i.get("body")))
             and ((i.get("user") or {}).get("login", "").lower() not in MAINTAINERS),
         }
         for i in issues
@@ -731,6 +730,23 @@ def quota_left():
         return None
 
 
+def store_claim_scan(state, key, hit):
+    """Record a successful full scan and return the previously observed claimant."""
+    claims = state.setdefault("claim_flags", {})
+    released = state.setdefault("claim_released", {})
+    previous = claims.get(key)
+    if isinstance(hit, tuple):
+        claims[key] = hit[0]
+    else:
+        claims.pop(key, None)
+    if hit == SCAN_RELEASED:
+        released[key] = True
+    else:
+        released.pop(key, None)
+    state.setdefault("claim_checked", {})[key] = int(time.time())
+    return previous
+
+
 def backfill_claims(repo, snap, state, budget):
     """
     Learn about claims that were made before we started watching.
@@ -743,8 +759,7 @@ def backfill_claims(repo, snap, state, budget):
     Nothing here asserts "free". An issue we have not read yet is recorded as unknown, and the
     commands say so, because reporting an unverified issue as free is the failure we are fixing.
     """
-    checked = state.setdefault("claim_checked", {})
-    claims = state.setdefault("claim_flags", {})
+    checked = state.get("claim_checked", {})
     for num, v in sorted(snap.items(), key=lambda kv: -int(kv[0])):
         if budget[0] <= 0:
             break
@@ -763,15 +778,7 @@ def backfill_claims(repo, snap, state, budget):
             # Could not read the comments — leave the issue unknown rather than minting a
             # verdict from a failed request. It will be retried on a later cycle.
             continue
-        checked[key] = int(time.time())
-        if hit == SCAN_RELEASED:
-            claims.pop(key, None)
-            state.setdefault("claim_released", {})[key] = True
-        elif hit:
-            claims[key] = hit[0]
-            state.setdefault("claim_released", {}).pop(key, None)
-        else:
-            claims.pop(key, None)
+        store_claim_scan(state, key, hit)
 
 
 def diff_repo(repo, old, new, seeded):
@@ -812,10 +819,6 @@ def diff_comments(repo, old, new, budget, state):
     changed issue, so it is capped by `budget`.
     """
     out = []
-    # Who we have already flagged as claiming each issue, so a claimant's follow-up comment
-    # ("any update?") does not re-fire the same "✋ ПРОСЯТ ЗАЯВКУ" every cycle.
-    flagged = state.setdefault("claim_flags", {})
-    released = state.setdefault("claim_released", {})
     for num, cur in new.items():
         prev = old.get(num)
         if not prev or cur["comments"] <= prev["comments"] or cur["assignee"]:
@@ -823,29 +826,37 @@ def diff_comments(repo, old, new, budget, state):
         # Our own claim is ours; a new comment on it must not fire "someone is claiming this".
         if mine(repo, num, cur["assignee"]):
             continue
-        if budget[0] <= 0 or (hit := latest_claim_comment(repo, num)) == SCAN_ERROR:
-            # Not scanned — either out of budget or the read failed. Roll the stored comment
-            # count back so the growth is still visible next cycle; the snapshot is written
-            # regardless, and swallowing the count here made the miss permanent.
+        hit = SCAN_ERROR
+        if budget[0] > 0:
+            budget[0] -= 1
+            hit = latest_claim_comment(repo, num)
+        if hit == SCAN_ERROR:
+            # Preserve the change for a retry when quota or connectivity returns.
             cur["comments"] = prev["comments"]
             continue
-        budget[0] -= 1
-        key = f"{repo}#{num}"
-        if hit == SCAN_RELEASED:
-            flagged.pop(key, None)
-            released[key] = True
-        elif hit:
+        previous = store_claim_scan(state, f"{repo}#{num}", hit)
+        if isinstance(hit, tuple):
             who, text = hit
-            released.pop(key, None)
-            if flagged.get(key) == who:
-                continue  # already alerted on this person's claim
-            flagged[key] = who
+            if previous == who:
+                continue
             out.append(f"{tr('a_claimreq')} {esc(who)}, {esc(short(repo))} #{num}\n"
                        f"{esc(cur['title'])}\n<i>{esc(text)}</i>\n{issue_url(repo, num)}")
-        else:
-            # No claim in the comments — clear any stale flag so a real claim later still fires.
-            flagged.pop(key, None)
     return out
+
+
+def review_summary(repo, num):
+    """Return the total and newest review after every page has been read."""
+    total, latest, page = 0, None, 1
+    while True:
+        reviews, err = gh(f"/repos/{repo}/pulls/{num}/reviews?per_page=100&page={page}")
+        if err or not isinstance(reviews, list):
+            return None
+        total += len(reviews)
+        if reviews:
+            latest = reviews[-1]
+        if len(reviews) < 100:
+            return total, latest
+        page += 1
 
 
 def check_pr(state):
@@ -856,7 +867,7 @@ def check_pr(state):
     # snapshot meant an auto-picked target silently vanished and MERGED could never fire. One
     # extra pass lets it fire; the target is gone from `fresh` next cycle either way.
     targets = list(dict.fromkeys(list(state.get("pr_targets") or []) + fresh))
-    state["pr_targets"] = fresh
+    state["pr_targets"] = list(fresh)
     watch = state.setdefault("pr_watch", {})
     # Drop snapshots we no longer follow, so state does not grow without bound.
     for gone in [k for k in watch if k not in targets]:
@@ -869,6 +880,9 @@ def check_pr(state):
         repo, num = target.split("#", 1)
         pr, err = gh(f"/repos/{repo}/pulls/{num}")
         if err:
+            if not WATCH_PR and target not in fresh and not err.startswith(("HTTP 404", "HTTP 410")):
+                # Retry the closing transition if an automatically watched PR left the open list.
+                state["pr_targets"].append(target)
             continue
         # Reviews live in their own endpoint and are counted in NO field of the pull request:
         # `comments` counts issue comments, `review_comments` counts inline ones, and a review —
@@ -876,25 +890,25 @@ def check_pr(state):
         # actually writes — appears in neither. Watching only those two fields meant the bot stayed
         # silent through three blocking reviews in one day and spoke only when we commented
         # ourselves, because our own comments were the only thing incrementing the counter.
-        reviews, rerr = gh(f"/repos/{repo}/pulls/{num}/reviews")
-        latest = reviews[-1] if (not rerr and isinstance(reviews, list) and reviews) else None
+        slot = watch.setdefault(target, {})
+        prev = slot.get("snap") or {}
+        reviews = review_summary(repo, num)
+        count, latest = reviews if reviews is not None else (prev.get("reviews"), None)
         cur = {
             "state": pr["state"],
             "merged": bool(pr.get("merged_at")),
             "comments": pr["comments"] + pr["review_comments"],
-            # None, not 0, when the request failed: a fetch that did not happen must not read as
-            # "no reviews" and then as "+N" once it succeeds.
-            "reviews": None if rerr or not isinstance(reviews, list) else len(reviews),
-            "review_state": (latest or {}).get("state"),
-            "review_by": ((latest or {}).get("user") or {}).get("login"),
+            "reviews": count,
+            "reviews_paged": reviews is not None or prev.get("reviews_paged", False),
+            "review_state": (latest or {}).get("state") if reviews is not None else prev.get("review_state"),
+            "review_by": ((latest or {}).get("user") or {}).get("login") if reviews is not None else prev.get("review_by"),
             "mergeable": pr.get("mergeable"),
         }
-        # Keyed by target: one shared snapshot across PRs produced false "+N comments" the
-        # moment a second PR was watched, because each was compared against the other's counts.
-        slot = watch.setdefault(target, {})
-        prev = slot.get("snap")
         slot["snap"] = cur
-        if prev is None:
+        last_mergeable = slot.get("last_mergeable", prev.get("mergeable"))
+        if cur["mergeable"] is not None:
+            slot["last_mergeable"] = cur["mergeable"]
+        if not prev:
             continue
         link = f"https://github.com/{repo}/pull/{num}"
         if cur["merged"] and not prev["merged"]:
@@ -911,6 +925,8 @@ def check_pr(state):
         if (
             cur["reviews"] is not None
             and prev.get("reviews") is not None
+            # An old snapshot capped at 30 cannot establish how many reviews are new.
+            and (prev.get("reviews_paged") or prev["reviews"] < 30)
             and cur["reviews"] > prev["reviews"]
         ):
             out.append(
@@ -920,10 +936,8 @@ def check_pr(state):
         # GitHub returns mergeable=None while recomputing after a push, so a real conflict can
         # arrive as True -> None -> False and slip past a naive prev/cur check. Track the last
         # DEFINITE value instead of the immediately-previous one.
-        if cur["mergeable"] is False and slot.get("last_mergeable") is not False:
+        if cur["mergeable"] is False and last_mergeable is not False:
             out.append(f"{tr('a_conflict', pr=esc(target))}\n{link}")
-        if cur["mergeable"] is not None:
-            slot["last_mergeable"] = cur["mergeable"]
     return out
 
 
@@ -980,9 +994,9 @@ def mine(repo, num, assignee=None):
     reality in the other direction: once GitHub shows someone else as the assignee, the claim
     has moved and saying "US" would be a comfortable lie. Assignee wins when it disagrees.
     """
-    if not MY_CLAIM or MY_CLAIM != f"{repo}#{num}":
-        return False
-    return not assignee or assignee.lower() == MY_LOGIN.lower()
+    if assignee:
+        return assignee.lower() == MY_LOGIN.lower()
+    return MY_CLAIM == f"{repo}#{num}"
 
 
 def cmd_free(state):
@@ -1282,34 +1296,31 @@ def main():
 
                 old = state["repos"].get(repo, {})
                 old_prs = state.get("prs", {}).get(repo, {})
-                if seeded:
-                    # A partial listing is common enough to matter: six were caught across five
-                    # repos in the first five minutes of watching for them. Ask the listing once
-                    # more before interrogating each missing item - a second opinion costs one
-                    # request, per-item confirmation costs one per item, and moss alone can drop
-                    # twenty-five issues in a single bad reply.
-                    miss_i = [n for n in old if n not in snapshot(issues)]
-                    miss_p = [n for n in old_prs if n not in pr_snapshot(prs)]
-                    if miss_i or miss_p:
-                        r_issues, r_prs, r_err = fetch_open(repo)
-                        # Take the fuller of the two readings. Never the shorter one: that is the
-                        # reply we already distrust.
-                        if not r_err and len(r_issues) >= len(issues) and len(r_prs) >= len(prs):
-                            issues, prs = r_issues, r_prs
                 new = snapshot(issues)
+                new_prs = pr_snapshot(prs)
+                if seeded and (old.keys() - new.keys() or old_prs.keys() - new_prs.keys()):
+                    # Two partial listings can omit different items. Keep every observed row
+                    # and confirm items absent from both through the individual issue API.
+                    r_issues, r_prs, r_err = fetch_open(repo)
+                    if not r_err:
+                        new.update(snapshot(r_issues))
+                        new_prs.update(pr_snapshot(r_prs))
                 if seeded:
                     new = keep_unconfirmed(repo, old, new, "issue")
                 alerts += diff_repo(repo, old, new, seeded)
+                # A deferred live scan must keep its alert baseline. Historical scans seed
+                # silently, so allowing one here could swallow a claim on the next poll.
+                historical = {n: row for n, row in new.items()
+                              if n not in old or row["comments"] == old[n]["comments"]}
                 if seeded:
                     alerts += diff_comments(repo, old, new, budget, state)
                 state["repos"][repo] = new
 
-                new_prs = pr_snapshot(prs)
                 if seeded:
                     new_prs = keep_unconfirmed(repo, old_prs, new_prs, "pull request")
+                state.setdefault("prs", {})[repo] = new_prs
                 alerts += diff_prs(repo, old_prs, new_prs, seeded,
                                    watched_prs(state)[0])
-                state.setdefault("prs", {})[repo] = new_prs
 
                 if repo not in seen:
                     seen.append(repo)
@@ -1328,7 +1339,7 @@ def main():
                 # to spare. Reading history is the lowest-priority work here: going blind on new
                 # events to finish a backlog would trade a live signal for an old one.
                 if back_budget[0] > 0 and (quota_headroom is None or quota_headroom > 15):
-                    backfill_claims(repo, new, state, back_budget)
+                    backfill_claims(repo, historical, state, back_budget)
 
             alerts += check_pr(state)
 
